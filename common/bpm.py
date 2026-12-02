@@ -89,14 +89,16 @@ def _sample_mean(eps_of_y, a, b, S=LAYER_SUBSAMPLES, harmonic=False):
 
 
 # ------------------------------------------------------------------------ geometry
-def lens_eps_function(layers, lam_nm, curved_R_um=None, n_top=1.0, kappa=None):
+def lens_eps_function(layers, lam_nm, curved_R_um=None, n_top=1.0, kappa=None, top_stack=None):
     """eps(y) [y in um, y = 0 at the core bottom, core [0, t_wg]] from the resolved
     layers dict of run_simulation (same values as the FDTD): air above, core, the stack
     (lipid/aqueous/mucin or --layers) below, then the cornea (layered default or
     constant --n-cornea). curved_R_um: bend radius -> conformal mapping.
     kappa: run_simulation's args.kappa {'wg','lip','aq','mu','co'} (extinction, n + i kappa),
     applied as in the FDTD: lip/aq/mu only to the legacy three-layer stack (a --layers
-    stack carries its absorption in the complex n)."""
+    stack carries its absorption in the complex n).
+    top_stack: layers ABOVE the core, listed from the core upward (same dicts as the
+    stack, e.g. the pre-lens tear film), then n_top (air)."""
     from common.layer_stack import stack_eps_profile
     from common.physics import cornea_default
     kap = dict(kappa or {})
@@ -121,6 +123,12 @@ def lens_eps_function(layers, lam_nm, curved_R_um=None, n_top=1.0, kappa=None):
     def eps(y):
         y = np.asarray(y, dtype=np.float64)
         e = np.full(y.shape, complex(n_top)**2, dtype=np.complex128)
+        if top_stack:                          # mirrored: depth above the core
+            above = y >= t_wg
+            if np.any(above):
+                e[above] = stack_eps_profile(-(y[above] - t_wg) - 1e-12, top_stack,
+                                             lambda d: np.full(np.shape(d), complex(n_top)**2),
+                                             y_top=0.0)
         e[(y >= 0.0) & (y < t_wg)] = n_wg*n_wg
         below = y < 0.0
         if np.any(below):
@@ -211,6 +219,13 @@ class BPM2D:
         self.X_lo = self.A_lo/kb2; self.X_up = self.A_up/kb2; self.X_d = (self.A_d - kb2)/kb2
         self.Npoly, self.Dpoly = _pade_polys(self.pade)
         self._dx = None
+        self._xs = 0.0                  # uniform eps shift (set_eps_shift), in units of X
+
+    def set_eps_shift(self, d_eps):
+        """Add a y-uniform d_eps to eps for the following steps (operator only; the
+        power / intensity diagnostics keep the geometry eps). Used by the rotational
+        mode decomposition (common/polar3d.py): d_eps = -(m^2 - 1/4)/(k0 rho)^2."""
+        self._xs = complex(self.k0**2*d_eps/self.kb**2) if d_eps else 0.0
 
     # -------------------------------------------------------------------- stepping
     def _prepare(self, dx_um):
@@ -228,14 +243,14 @@ class BPM2D:
 
     def _matvec(self, u, r):
         """(X - r) u"""
-        v = (self.X_d - r)*u
+        v = (self.X_d + self._xs - r)*u
         v[:-1] += self.X_up*u[1:]
         v[1:] += self.X_lo*u[:-1]
         return v
 
     def _solve(self, v, r):
         """(X - r)^-1 v"""
-        _, _, _, x, info = lapack.zgtsv(self.X_lo.copy(), (self.X_d - r).copy(),
+        _, _, _, x, info = lapack.zgtsv(self.X_lo.copy(), (self.X_d + self._xs - r).copy(),
                                         self.X_up.copy(), v)
         if info != 0:
             raise RuntimeError(f'zgtsv failed (info={info})')

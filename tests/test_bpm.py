@@ -165,7 +165,29 @@ def test_absorption_bookkeeping():
         assert r['A_cum']['core'][-1] == 0.0 and r['A_cum']['aqueous'][-1] > 0
 
 
+def test_top_layers():
+    """--top-layers: layers above the core (pre-lens tear film) in the index profile,
+    the run_bpm domain and regions; an empty top stack is the old air-only case."""
+    import contextlib
+    import io
+    sys.modules.setdefault('cupy', None)
+    import run_bpm
+    base = ['--geometry', 'lens', '--length-um', '10', '--vcsel-tilt', '20']
+
+    def prep(extra):
+        a = run_bpm.build_parser().parse_args(base + extra)
+        with contextlib.redirect_stdout(io.StringIO()):
+            return run_bpm.prepare(a, quiet=True)
+    c0, c1 = prep([]), prep(['--top-layers', 'Clad:2:1.31,Tear:2.5:1.333,Lipid:0.05:1.47'])
+    n = lambda c, y: float(np.sqrt(c['bp']._eps_of_y(np.array([y]))).real[0])  # noqa: E731
+    for y, want in ((251.0, 1.31), (253.0, 1.333), (254.52, 1.47), (256.0, 1.0)):
+        assert abs(n(c1, y) - want) < 1e-9, (y, n(c1, y))
+    assert abs(n(c0, 251.0) - 1.0) < 1e-12 and abs(n(c1, 249.0) - n(c0, 249.0)) < 1e-12
+    assert c1['regions']['top'] == (250.0, 254.55) and 'top' not in c0['regions']
+    assert c1['y'][-1] > c0['y'][-1] + 4.5
+
+
 if __name__ == '__main__':
     for f in (test_eigenmode_phase_and_power, test_snell_refraction, test_lens_vs_mode_expansion,
-              test_facet_fresnel, test_z_spreading, test_absorption_bookkeeping):
+              test_facet_fresnel, test_z_spreading, test_absorption_bookkeeping, test_top_layers):
         f(); print('OK', f.__name__)

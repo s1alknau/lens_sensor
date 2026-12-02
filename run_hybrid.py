@@ -219,6 +219,9 @@ def main(argv=None):
         **{f'bpm_A_rate_{k}': v for k, v in r.get('A_rate', {}).items()},
         kappa=str(c['kappa']), **ret)
     print(f'  Saved: {out}')
+    if args.curved_plot and c['curved']:
+        from common import curved_view
+        curved_view.main([out, '--log', '--x-range', f'{x_h - 20:g}', f'{x_h + L_f + 20:g}'])
     return out
 
 

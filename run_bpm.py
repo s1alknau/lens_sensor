@@ -70,7 +70,14 @@ def build_parser():
                         'air gap, facet, near field exactly as run_simulation.py, same '
                         '--resolution-nm) taken X um after the facet, instead of the analytic '
                         'facet model. Costs ~1 min FDTD per 10 um at 40 nm.')
+    g.add_argument('--top-layers', default=None, metavar='SPEC',
+                   help='Layers ABOVE the core (lens: pre-lens tear film), from the core upward, '
+                        'as --layers: "Name:thickness_um:n,..." (n a number or material: aqueous, '
+                        'lipid, ...); air above. Default: air directly on the core. BPM only.')
     g.add_argument('--bpm-out', default=None, help='Output file (default results/bpm_*.npz)')
+    g.add_argument('--curved-plot', action='store_true',
+                   help='also save *_curved.png: the result on the real, bent lens '
+                        '(common/curved_view.py; curved runs only)')
     return ap
 
 
@@ -114,11 +121,14 @@ def prepare(args, quiet=False):
     yb = B.stack_bottom_um(layers)
     curved = R_BEND_UM if (args.curved and args.geometry == 'lens') else None
     kappa = dict(getattr(args, 'kappa', {}) or {})
-    eps = B.lens_eps_function(layers, lam, curved_R_um=curved, kappa=kappa)
+    from common.layer_stack import parse_layer_stack, stack_total_um
+    top = parse_layer_stack(getattr(args, 'top_layers', None), lam) or []
+    t_top = stack_total_um(top)
+    eps = B.lens_eps_function(layers, lam, curved_R_um=curved, kappa=kappa, top_stack=top)
     # domain as the FDTD: 10 um below the core (tear film + cornea), 5 um air above,
     # plus 2 um PML on each side
-    y_lo, y_hi = -10.0 - 2.0, t_wg + 5.0 + 2.0
-    y = B.graded_grid(y_lo, y_hi, [(yb - 0.5, 0.5), (t_wg - 0.5, t_wg + 0.5)],
+    y_lo, y_hi = -10.0 - 2.0, t_wg + t_top + 5.0 + 2.0
+    y = B.graded_grid(y_lo, y_hi, [(yb - 0.5, 0.5), (t_wg - 0.5, t_wg + t_top + 0.5)],
                       args.bpm_dy_fine_nm/1000.0, args.bpm_dy_core_nm/1000.0)
     tilt = float(args.vcsel_tilt)
     th_core = math.asin(math.sin(math.radians(tilt))/n_wg)
@@ -140,6 +150,8 @@ def prepare(args, quiet=False):
         print(f'  Geometry  : {geo}   core {t_wg:g} um n={n_wg:.4f}')
         from common.layer_stack import describe
         print(f'  Layers    : {describe(layers["stack"])}')
+        if top:
+            print(f'  Above core: {describe(top)} | air')
         print(f'  Beam      : waist {args.vcsel_waist:g} um, tilt {tilt:g} deg in air '
               f'({math.degrees(th_core):.2f} deg in the core), centre y={yc:g} um, pol {pol}')
         print(f'  Facet     : waist {dist:g} um before the facet, beam defined {air:g} um before it '
@@ -150,7 +162,9 @@ def prepare(args, quiet=False):
               f'Pade ({args.bpm_pade},{args.bpm_pade}), n_ref {n_ref:.4f}')
         print('==============================================================')
     regions = {'core': (0.0, t_wg), 'tear': (yb, 0.0), 'cornea': (y_lo + 2.0, yb),
-               'air': (t_wg, y_hi - 2.0)}
+               'air': (t_wg + t_top, y_hi - 2.0)}
+    if top:
+        regions['top'] = (t_wg, t_wg + t_top)
     # absorption per layer: core, each tear-film layer, cornea (inside the domain)
     from common.layer_stack import stack_bounds
     absorb = {'core': (0.0, t_wg)}
@@ -159,7 +173,7 @@ def prepare(args, quiet=False):
     absorb['cornea'] = (y_lo + 2.0, yb)
     return dict(layers=layers, lam=lam, t_wg=t_wg, n_wg=n_wg, yb=yb, curved=curved, y=y,
                 y_lo=y_lo, y_hi=y_hi, tilt=tilt, th_core=th_core, n_ref=n_ref, pol=pol, bp=bp,
-                u0=u0, eta=eta, air_um=air, regions=regions, absorb_regions=absorb, kappa=kappa,
+                u0=u0, eta=eta, air_um=air, regions=regions, top_stack=top, absorb_regions=absorb, kappa=kappa,
                 probes=[-d for d in PROBE_DEPTHS_UM])
 
 
@@ -291,6 +305,9 @@ def main(argv=None):
                f'_off{args.vcsel_offset:g}')
         out = os.path.join(ROOT, 'results', tag.replace('__', '_') + '.npz')
     save_npz(out, r, c, args, L, x0_um=x0, zm=zm)
+    if args.curved_plot and c['curved']:
+        from common import curved_view
+        curved_view.main([out, '--log'])
     return out
 
 
