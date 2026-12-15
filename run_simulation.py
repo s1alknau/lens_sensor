@@ -318,6 +318,7 @@ def _run_2d(args, layers):
     import fdtd2d_core as d2
     d2.KAPPA = dict(getattr(args, 'kappa', {}) or {})   # Absorption je Schicht
     d2.SRC_CORE_ONLY = bool(getattr(args, 'source_core_only', False))   # Quelle nur im Kern
+    d2.SRC_APERTURE_UM = getattr(args, 'vcsel_aperture_um', None)       # harte Blende
     d2.LASER_POWER_MW = float(args.laser_power)          # VCSEL-Leistung (Analyzer-Skalierung)
     result = d2.run_beads(
         wg_mat=args.wg_material, bead_mat=args.bead_material,
@@ -447,6 +448,7 @@ def _run_3d(args, layers):
         result = f3d.run_3d(
             steps_factor=args.steps_factor, calibrate_steps=args.calibrate,
             save_vector=args.save_vector, check_resources=args.check_resources,
+            cw_vector=bool(getattr(args, 'cw_vector', False)),
             allow_large=args.allow_large, boundary=(args.boundary or 'cpml'),
             pec_faces=pec_faces, end_facet_um=args.end_facet, cad=_cad,
             pulse_cycles=args.pulse_cycles, **common)
@@ -715,6 +717,10 @@ def build_parser():
                        metavar='MW', help='Optical output power of the VCSEL in mW (default 20). '
                                           'Fields are scaled to it in the analyzer; the log '
                                           'shows the power coupled into the waveguide.')
+    g_src.add_argument('--vcsel-aperture-um', type=float, default=None, metavar='A',
+                       help='Hard aperture (slit) of full width A um, centred on the beam, in the '
+                            'source plane: the Gaussian is cut off outside |y - yc| > A/2 (2D only). '
+                            'The emitted power is the light through the slit.')
     g_src.add_argument('--source-core-only', action='store_true',
                        help='Inject the source ONLY inside the waveguide core (soft 0.2 um edge): '
                             'no direct light from the Gaussian tails into air/tear film '
@@ -747,7 +753,13 @@ def build_parser():
     g_3d.add_argument('--end-facet', type=float, default=0.0,
                       help='Air zone at the WG end in um -> Fresnel (3D full only)')
     g_3d.add_argument('--save-vector', action='store_true',
-                      help='Save Ex,Ey,Ez (3D full only)')
+                      help='Save Ex,Ey,Ez snapshots over the run (3D full only). Not steady-state '
+                           'phase data: for the scattered field of all components use --cw-vector')
+    g_3d.add_argument('--cw-vector', action='store_true',
+                      help='Keep the steady-state complex amplitude of ALL three E components '
+                           '(Ex, Ey, Ez on their own Yee grids, saved as Ex_cwvec/Ey_cwvec/Ez_cwvec in *_vol3d.npz), so that '
+                           'the scattered field |E_bead - E_ref|^2 can be evaluated vectorially '
+                           '(TE and TM). 3D full only; ~16 extra bytes per cell on the GPU.')
 
     g_stitch = ap.add_argument_group('Stitch / Meep')
     g_stitch.add_argument('--window-um', type=float, default=None,
@@ -850,6 +862,12 @@ def resolve_args(args):
               'Use cpml for quantitative results.')
     if args.dim == 2 and str(args.boundary or '').lower() == 'sponge':
         raise SystemExit('--boundary sponge is available in 3D only (2D: cpml or mur1).')
+
+    if getattr(args, 'cw_vector', False) and (args.dim != 3 or args.method != 'full'
+                                               or args.engine != 'native'):
+        raise SystemExit('--cw-vector is implemented for the native 3D solver, method full only.')
+    if getattr(args, 'vcsel_aperture_um', None) and (args.dim != 2 or args.engine != 'native'):
+        raise SystemExit('--vcsel-aperture-um is implemented for the native 2D solver only.')
 
     # 'sliding' gibt es nur in 2D
     if args.dim == 3 and args.method == 'sliding':

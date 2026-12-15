@@ -685,7 +685,8 @@ def _host_free_gb():
 
 
 def check_resources_3d(Nx, Ny, Nz, n_snapshots, vol_dtype, save_vector,
-                       dx_nm, safety=0.85, boundary='cpml', bead=False, lossy=None):
+                       dx_nm, safety=0.85, boundary='cpml', bead=False, lossy=None,
+                       cw_vector=False):
     """Schaetzt VRAM- (Felder) und Host-RAM-Bedarf (Snapshot-Puffer) und
     vergleicht mit dem tatsaechlich Freien. Rueckgabe (ok, report, hints).
     Aendert NICHTS - nur Pruefung + konkrete Empfehlungen.
@@ -705,8 +706,8 @@ def check_resources_3d(Nx, Ny, Nz, n_snapshots, vol_dtype, save_vector,
     # Gemessen (CuPy-Pool-Peak, 25M Zellen, CPML, Vektor-Modus): ~99 Byte/Zelle = ~25
     # float32-Volumen (6 Felder, ce_x/y/z, CW-/Iavg-Akkumulatoren, Curl-Temporaere je
     # Komponente). Frueher 18 angesetzt -> 36M-Zellen-Fall als "passt" gemeldet, dann OOM.
-    vram_need = (cells*(26 + (5 if lossy else 0))*4/1e9   # Absorption: D_x/y/z (+Aufbau)
-                 + _cpml_b/1e9)
+    vram_need = (cells*(26 + (5 if lossy else 0) + (4 if cw_vector else 0))*4/1e9
+                 + _cpml_b/1e9)                  # Absorption: D_x/y/z; cw_vector: 2 complex64
     bpp = 2 if vol_dtype == 'float16' else 4
     ncomp = 3 if save_vector else 1
     # Host: build_eps3d legt das volle eps-Array (float32) im RAM an (broadcast+copy)
@@ -714,6 +715,8 @@ def check_resources_3d(Nx, Ny, Nz, n_snapshots, vol_dtype, save_vector,
     # Snapshot-Puffer (+30% fuer Kompression/Save).
     host_eps = cells*4/1e9
     host_need = host_eps + n_snapshots*cells*bpp*ncomp/1e9*1.3
+    if cw_vector:                                  # 3 complex64 + Kolokation auf dem Host
+        host_need += cells*24*2/1e9
     lines = [f'[Resource check] Domain {Nx}x{Ny}x{Nz} = {cells/1e6:.0f}M cells, '
              f'{n_snapshots} snapshots, vector={"yes" if save_vector else "no"}']
     ok = True
@@ -818,8 +821,17 @@ def run_3d(label, wg_n, t_wg_um=5.0,
            pec_faces=(), end_facet_um=0.0,
            vcsel_tilt_deg=0.0, vcsel_offset_y_um=0.0, vcsel_offset_z_um=0.0,
            input_gap_um=0.0, polarization='s', allow_large=False, boundary='cpml',
-           cad=None, pulse_cycles=30.0, stack=None):
+           cad=None, pulse_cycles=30.0, stack=None, cw_vector=False):
     """Volle 3D-FDTD-Simulation. Rueckgabe: result-dict mit 3D-Volumina.
+    cw_vector: zusaetzlich die eingeschwungene komplexe Amplitude ALLER drei
+    E-Komponenten (Ex, Ey, Ez) akkumulieren (im selben DFT-Fenster wie die
+    Hauptkomponente) und auf den EIGENEN Yee-Gittern zurueckgeben (cw_vec =
+    {'x': (Nx-1,Ny,Nz), 'y': (Nx,Ny-1,Nz), 'z': (Nx,Ny,Nz-1)}, complex64). Nicht auf
+    Zellzentren mitteln: eine laufende Welle verliert dabei den Faktor cos(k dx/2) an
+    Amplitude (50 nm in PS: ~8 % Intensitaet). Erst |E_c|^2 bilden, dann die glatte
+    Intensitaet auf ein gemeinsames Gitter bringen (scripts/eval_bead_scatter3d.py).
+    Damit ist das Streufeld |E_mit - E_ohne|^2 vektoriell auswertbar (TE und TM).
+    Kosten: 2 weitere complex64-Volumen auf der GPU (~16 Byte/Zelle).
 
     stack: frei konfigurierbarer Schichtstapel unter dem Kern (common.layer_stack);
     None = Legacy Lipid/Aqueous/Mucin aus t_*/n_* (unveraendert).
@@ -903,6 +915,7 @@ def run_3d(label, wg_n, t_wg_um=5.0,
     # mit konkreten Vorschlaegen, ausser --allow-large erzwingt es.
     ok, report, hints = check_resources_3d(
         Nx, Ny, Nz, n_snapshots, vol_dtype, save_vector, dx_nm, boundary=boundary,
+        cw_vector=cw_vector,
         bead=bool(bead and BEAD_SUBPIXEL), lossy=(None if stack is None else _stack_lossy(stack)))
     if check_resources or not ok:
         print(report)
@@ -1063,6 +1076,11 @@ def run_3d(label, wg_n, t_wg_um=5.0,
     _steps_per_T = max(4, int(round((1.0/f0)/dt)))
     n_acc_cw = min(steps_total, 8*_steps_per_T)
     acc_cw = xp.zeros_like(src_field, dtype=xp.complex64); nacc_cw = 0
+    # cw_vector: die beiden NICHT getriebenen Komponenten zusaetzlich (eigene Yee-Gitter);
+    # die getriebene steckt schon in acc_cw.
+    acc_vec = ({c: xp.zeros_like(F, dtype=xp.complex64)
+                for c, F in (('x', Ex), ('y', Ey), ('z', Ez)) if F is not src_field}
+               if cw_vector else {})
     # Konvergenztest nur auf der z-Mittelebene (spart ein zweites Volumen im VRAM)
     _kc = src_field.shape[2]//2
     acc_pl_a = xp.zeros(src_field.shape[:2], dtype=xp.complex64); n_pl_a = 0   # Fenster davor
@@ -1174,6 +1192,8 @@ def run_3d(label, wg_n, t_wg_um=5.0,
             _ph = np.exp(-1j*_omega*t_phys)
             acc_cw += src_field.astype(xp.complex64)*_ph
             nacc_cw += 1
+            for _c, _A in acc_vec.items():
+                _A += {'x': Ex, 'y': Ey, 'z': Ez}[_c].astype(xp.complex64)*_ph
             for _k, _il in _fl_planes.items():          # exakter Fluss (E und H)
                 _flux.add(_k, t_phys, pairs_3d(_il, Ey, Ez, Hy, Hz))
             for _k, _pr in _sbox.faces_3d(Ex, Ey, Ez, Hx, Hy, Hz):   # Seiten (Bilanz)
@@ -1192,6 +1212,8 @@ def run_3d(label, wg_n, t_wg_um=5.0,
                 acc_pl_a = acc_pl_b; n_pl_a = n_pl_b
                 acc_pl_b = xp.zeros_like(acc_pl_a); n_pl_b = 0
                 acc_cw[...] = 0; nacc_cw = 0
+                for _A in acc_vec.values():
+                    _A[...] = 0
                 _flux.reset()
                 steps_total += n_acc_cw; n_run += n_acc_cw
             else:
@@ -1304,6 +1326,16 @@ def run_3d(label, wg_n, t_wg_um=5.0,
             tk = (k/nfr_cw)*(1.0/f0)
             _cw_vol[k] = to_np(xp.real(Ecw*np.exp(1j*_omega*tk)).astype(_vdt_xp))
         _cw_vol.flush()
+    _cw_vec = None
+    if cw_vector and nacc_cw > 0:
+        # komplexe Amplituden aller drei Komponenten -> Host, je auf ihrem Yee-Gitter
+        _cw_vec = {}
+        for _c, _F in (('x', Ex), ('y', Ey), ('z', Ez)):
+            _A = acc_cw if _F is src_field else acc_vec[_c]
+            _cw_vec[_c] = to_np((2.0/nacc_cw)*_A).astype(np.complex64)
+        del acc_vec
+        print(f'  [CW vector] steady-state amplitude of Ex, Ey, Ez kept '
+              f'({sum(v.nbytes for v in _cw_vec.values())/1e9:.2f} GB, own Yee grids)')
     _rs = _result_stack(stack, t_lip_um, t_aq_um, t_mu_um, n_lip, n_aq, n_mu)
     _cw_ok = source_type != 'pulse' and _flux.has('src_up') and _flux.has('src_dn')
     _vres = _vcsel_res(((_flux.flux('src_dn') - _flux.flux('src_up'))*dx*dx) if _cw_ok else None,
@@ -1321,7 +1353,7 @@ def run_3d(label, wg_n, t_wg_um=5.0,
                 vols_ex=_vx, vols_ey=_vy, vector=bool(save_vector),
                 _stream_paths=_stream_paths,
                 snap_steps=snap_steps, snap_times=snap_times, Iavg=Iavg_np,
-                cw_vol=_cw_vol, view_primary='transient', f0=f0,
+                cw_vol=_cw_vol, cw_vec=_cw_vec, view_primary='transient', f0=f0,
                 transmission_intensity=Tr_I, transmission_def=tr_def,
                 cw_rel_change=cw_rel_change,
                 total_time=total_time, steps_total=steps_total, dt=dt,
@@ -2451,6 +2483,14 @@ def save_results_3d(result, out_dir='results', prefix='fdtd3d',
         if _reg is not None:
             _s3 = ezs3d.shape[1:]
             vol_kw['cad_region'] = np.asarray(_reg)[:_s3[0], :_s3[1], :_s3[2]].astype(np.int8)
+    # cw_vector: eingeschwungene komplexe Amplitude aller drei E-Komponenten
+    # (Zellzentren) -> Streufeld vektoriell auswertbar (scripts/eval_bead_scatter3d.py)
+    if result.get('cw_vec') is not None:
+        for _c, _v in result['cw_vec'].items():          # eigene Yee-Gitter, complex64
+            vol_kw[f'E{_c}_cwvec'] = np.asarray(_v, dtype=np.complex64)
+        vol_kw['cw_vec_grid'] = np.array(['Yee: Ex (Nx-1,Ny,Nz), Ey (Nx,Ny-1,Nz), '
+                                          'Ez (Nx,Ny,Nz-1); nodes at x0 + i dx'])
+        print('  [CW vector] saving Ex_cwvec, Ey_cwvec, Ez_cwvec (own Yee grids)')
     # Vektor-Modus: Ex, Ey zusaetzlich (zellzentriert, gleiche Shape wie Ez)
     if result.get('vector') and result.get('vols_ex') is not None:
         vol_kw['Ex'] = result['vols_ex']

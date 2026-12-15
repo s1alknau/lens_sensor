@@ -54,6 +54,7 @@ TEAR_BUFFER = 10.0e-6
 KAPPA = {}
 # Quelle nur im Kern einpraegen (--source-core-only), gesetzt vom Treiber
 SRC_CORE_ONLY = False
+SRC_APERTURE_UM = None     # hard slit (full width, um) on the VCSEL beam in the source plane
 # optische VCSEL-Leistung [mW] (--laser-power), gesetzt vom Treiber; nur fuer die
 # Skalierung im Analyzer (FDTD ist linear) und die Ausgabe der eingekoppelten Leistung
 LASER_POWER_MW = vcsel.VCSEL_DEFAULTS['power_mw']
@@ -393,6 +394,10 @@ def _vcsel_source_2d(Ny, dx, dt, T_WG, src_ix, vcsel_offset, vcsel_waist, lambda
     iy_src = int(round((yc - y0_m)/dx))
     y_um = (y0_m + np.arange(Ny)*dx)*1e6
     amp, ph = vcsel.profile_1d(y_um, yc*1e6, z_um, vcsel_waist, lambda_nm, n_src, tilt)
+    if SRC_APERTURE_UM:
+        amp = amp*(np.abs(y_um - (yc*1e6)) <= 0.5*float(SRC_APERTURE_UM))
+        print(f'  Source: hard aperture {float(SRC_APERTURE_UM):g} um wide in the source plane '
+              f'(Gaussian cut off outside, emitted power = light through the slit)')
     if SRC_CORE_ONLY:
         if y_center_m is None:
             amp = amp*core_source_mask(y_um, T_WG*1e6)
